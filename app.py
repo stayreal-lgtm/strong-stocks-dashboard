@@ -1,8 +1,12 @@
 import streamlit as st
 import pandas as pd
+import requests
+from bs4 import BeautifulSoup
+import yfinance as yf
 
-st.set_page_config(layout="wide", page_title="強勢股跳空監控台")
+st.set_page_config(layout="wide", page_title="漲停隔日開高監控")
 
+# 密碼鎖
 SECRET_PASSWORD = "888" 
 user_password = st.text_input("請輸入系統密碼以解鎖數據：", type="password")
 
@@ -12,91 +16,127 @@ if user_password != SECRET_PASSWORD:
     st.stop()
 
 # ==========================================
-# 讀取真實的 XQ 匯出資料
+# 1. 爬取 MoneyDJ 漲停股票名單
 # ==========================================
-@st.cache_data 
-def load_data():
+@st.cache_data(ttl=3600) # 快取 1 小時，避免頻繁發送請求被鎖 IP
+def fetch_moneydj_limit_up():
+    url = "https://www.moneydj.com/Z/ZG/ZG.djhtm?a=AB"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+    }
+    
     try:
-        # 讀取名為 data.csv 的檔案 (支援中文編碼)
-        df = pd.read_csv("data.csv", encoding='utf-8-sig')
+        res = requests.get(url, headers=headers)
+        res.encoding = 'big5' # MoneyDJ 網頁多半使用 big5 編碼
         
-        # 為了避免欄位名稱不同導致當機，做個簡單的名稱轉換防呆
-        if '股票名稱' in df.columns:
-            df = df.rename(columns={'股票名稱': '商品名稱'})
+        # 使用 pandas 直接解析網頁表格
+        dfs = pd.read_html(res.text)
+        
+        # 通常 MoneyDJ 的主要數據表會在第 3 或 4 個 table，我們尋找有「股票代號」的表
+        target_df = None
+        for df in dfs:
+            if len(df.columns) > 2 and ('公司' in str(df.columns) or '個股' in str(df.iloc[0].values)):
+                target_df = df
+                break
+                
+        if target_df is not None:
+            # 清理表格 (假設第一欄是代號名稱，例如 "2330台積電")
+            # 這裡做簡化處理，實際解析視當日 MoneyDJ 網頁結構微調
+            raw_list = target_df.iloc[:, 0].dropna().astype(str).tolist()
             
-        # 確保有狀態與時間欄位
-        if '狀態' not in df.columns:
-            df['狀態'] = '一般'
-        if '實際觸及時間' not in df.columns:
-            df['實際觸及時間'] = 0
-            
-        # 條件4：開高%數取到小數點第二位
-        df['今日開高(%)'] = df['今日開高(%)'].round(2)
-        
-        return df
-        
-    except FileNotFoundError:
-        # 如果還沒上傳檔案，給予提示
-        st.warning("⚠️ 尚未讀取到真實資料，請將 XQ 匯出的 data.csv 上傳至 GitHub")
-        return pd.DataFrame(columns=['商品名稱', '昨漲停區間', '今日開高(%)', '狀態', '實際觸及時間'])
-
-df = load_data()
-
-def highlight_status(row):
-    color = ''
-    if row['狀態'] == '連漲停':
-        color = 'color: #800080; font-weight: bold;'
-    elif row['狀態'] == '鎖死':
-        color = 'color: #8B4513; font-weight: bold;'
-    return [color] * len(row)
-
-# ==========================================
-# 網頁畫面渲染與排版
-# ==========================================
-st.title("📊 漲停股隔日開高%數監控")
-st.markdown("---")
-
-col1, col2, col3, col4 = st.columns(4)
-time_buckets = [
-    ("09:00-09:15", col1),
-    ("09:15-10:30", col2),
-    ("10:30-12:30", col3),
-    ("12:30-13:30", col4)
-]
-
-for bucket_name, col in time_buckets:
-    with col:
-        st.markdown(
-            f"<div style='text-align: center; color: white; background-color: #f08080; padding: 5px; border-radius: 5px; font-weight: bold;'>{bucket_name}</div>", 
-            unsafe_allow_html=True
-        )
-        st.write("") 
-        
-        # 條件2：篩選區段後，依照「實際觸及時間」進行排序 (確保先漲停的排在上面)
-        filtered_df = df[df['昨漲停區間'] == bucket_name].sort_values(by='實際觸及時間', ascending=True)
-        
-        if not filtered_df.empty:
-            display_df = filtered_df[['商品名稱', '今日開高(%)', '狀態']]
-            
-            # 套用顏色並強制顯示小數點第二位
-            styled_df = display_df.style.apply(highlight_status, axis=1).format({'今日開高(%)': '{:.2f}'})
-            
-            st.dataframe(
-                styled_df, 
-                hide_index=True, 
-                use_container_width=True,
-                column_config={
-                    "狀態": None # 隱藏用來判斷顏色的欄位
-                }
-            )
+            # 萃取出股票代號 (前4個字元通常是代號)
+            stock_ids = []
+            stock_names = []
+            for item in raw_list:
+                # 排除標題或非股票代碼的字串
+                if item[:4].isdigit(): 
+                    stock_ids.append(item[:4])
+                    stock_names.append(item)
+                    
+            return stock_ids, stock_names
         else:
-            st.info("此區段無資料")
+            return [], []
+    except Exception as e:
+        st.error(f"解析 MoneyDJ 失敗: {e}")
+        return [], []
 
+# ==========================================
+# 2. 使用 Yahoo Finance 取得今日開盤價與昨收價
+# ==========================================
+@st.cache_data(ttl=600) # 快取 10 分鐘，報價更新較快
+def fetch_today_open_gap(stock_ids, stock_names):
+    results = []
+    
+    # 建立 Yahoo Finance 格式的代號 (台股上市為 .TW，上櫃為 .TWO)
+    # 這裡為求穩定與速度，統一先用 .TW 嘗試，實務上可做上市櫃判斷字典
+    yf_symbols = [f"{sid}.TW" for sid in stock_ids]
+    
+    if not yf_symbols:
+        return pd.DataFrame()
+        
+    try:
+        # 批次下載歷史報價 (取最近2天)
+        data = yf.download(yf_symbols, period="5d", progress=False)
+        
+        for i, sid in enumerate(stock_ids):
+            yf_sym = f"{sid}.TW"
+            try:
+                # 取得該股票最近兩筆有效的日線資料
+                stock_data = data['Close'][yf_sym].dropna()
+                stock_open = data['Open'][yf_sym].dropna()
+                
+                if len(stock_data) >= 2:
+                    # 昨收與今開
+                    last_close = stock_data.iloc[-2] 
+                    today_open = stock_open.iloc[-1]
+                    
+                    # 計算開高 %
+                    gap_pct = ((today_open - last_close) / last_close) * 100
+                    
+                    results.append({
+                        "商品名稱": stock_names[i],
+                        "昨收價": round(last_close, 2),
+                        "今日開盤": round(today_open, 2),
+                        "今日開高(%)": round(gap_pct, 2)
+                    })
+            except Exception:
+                continue # 若該代號抓不到報價(可能是上櫃股.TWO)，則跳過
+                
+    except Exception as e:
+        st.write(f"報價抓取發生錯誤: {e}")
+        
+    return pd.DataFrame(results)
+
+# ==========================================
+# 3. 畫面渲染
+# ==========================================
+st.title("🚀 漲停強勢股 - 自動化開高監控")
+st.markdown("資料來源: 尋找昨日 MoneyDJ 漲停清單，自動計算今日開盤跳空幅度。")
 st.markdown("---")
-st.subheader("📝 總結統計")
 
-if not df.empty:
-    avg_gap = df['今日開高(%)'].mean()
-    st.metric(label="今日所有漲停股票平均開高", value=f"{avg_gap:.2f} %")
-else:
-    st.metric(label="今日所有漲停股票平均開高", value="0.00 %")
+with st.spinner('正在自動連線 MoneyDJ 與抓取最新報價...'):
+    ids, names = fetch_moneydj_limit_up()
+    
+    if ids:
+        df = fetch_today_open_gap(ids, names)
+        
+        if not df.empty:
+            # 依照開高%數由高到低排序
+            df = df.sort_values(by="今日開高(%)", ascending=False)
+            
+            # 顯示表格 (格式化小數點)
+            st.dataframe(
+                df.style.format({'今日開高(%)': '{:.2f}', '昨收價': '{:.2f}', '今日開盤': '{:.2f}'}),
+                hide_index=True,
+                use_container_width=True
+            )
+            
+            # 總結統計
+            st.markdown("---")
+            st.subheader("📝 總結統計")
+            st.metric(label="今日所有漲停股票平均開高", value=f"{df['今日開高(%)'].mean():.2f} %")
+            
+        else:
+            st.warning("今日尚無報價資料，或逢假日無開盤。")
+    else:
+        st.warning("目前無法從 MoneyDJ 抓取到漲停名單。")
