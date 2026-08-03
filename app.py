@@ -20,23 +20,22 @@ if user_password != SECRET_PASSWORD:
     st.stop()
 
 # ==========================================
-# 1. 同時爬取「上市」與「上櫃」漲停股票名單
+# 1. 爬取並精準標記上市（.TW）與上櫃（.TWO）
 # ==========================================
 @st.cache_data(ttl=3600) 
 def fetch_moneydj_limit_up():
-    urls = [
-        "https://www.moneydj.com/Z/ZG/ZG.djhtm?a=AB",      # 上市漲停
-        "https://www.moneydj.com/z/zg/zg_AB_1_0.djhtm"    # 上櫃漲停
+    targets = [
+        ("https://www.moneydj.com/Z/ZG/ZG.djhtm?a=AB", ".TW"),       # 上市
+        ("https://www.moneydj.com/z/zg/zg_AB_1_0.djhtm", ".TWO")    # 上櫃
     ]
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     }
     
-    all_stock_ids = []
-    all_stock_names = []
-    seen_ids = set() # 用來過濾重複
+    stock_list = []
+    seen_ids = set()
     
-    for url in urls:
+    for url, suffix in targets:
         try:
             res = requests.get(url, headers=headers, verify=False)
             res.encoding = 'big5' 
@@ -49,47 +48,48 @@ def fetch_moneydj_limit_up():
                 if clean_id.isdigit() and len(clean_id) == 4:
                     if clean_id not in seen_ids:
                         seen_ids.add(clean_id)
-                        all_stock_ids.append(clean_id)
-                        all_stock_names.append(name)
-        except Exception as e:
+                        stock_list.append({
+                            "id": clean_id,
+                            "name": name,
+                            "symbol": f"{clean_id}{suffix}" # 直接綁定正確的 Yahoo 代號
+                        })
+        except Exception:
             continue
             
-    return all_stock_ids, all_stock_names
+    return stock_list
 
 # ==========================================
-# 2. 使用 Yahoo Finance 取得今日開盤價與昨收價
+# 2. 使用 Yahoo Finance 批次抓取報價
 # ==========================================
 @st.cache_data(ttl=600) 
-def fetch_today_open_gap(stock_ids, stock_names):
+def fetch_today_open_gap(stock_list):
     results = []
     
-    # 支援上市 (.TW) 與自動雙重嘗試上櫃 (.TWO) 的防呆機制
-    for i, sid in enumerate(stock_ids):
-        # 先嘗試 .TW (上市)，若抓不到再嘗試 .TWO (上櫃)
-        for suffix in [".TW", ".TWO"]:
-            yf_sym = f"{sid}{suffix}"
-            try:
-                data = yf.download(yf_sym, period="5d", progress=False)
-                if not data.empty and 'Close' in data.columns and 'Open' in data.columns:
-                    stock_data = data['Close'].dropna()
-                    stock_open = data['Open'].dropna()
+    for stock in stock_list:
+        yf_sym = stock["symbol"]
+        try:
+            # 抓取最近 5 天資料
+            data = yf.download(yf_sym, period="5d", progress=False)
+            
+            if not data.empty and 'Close' in data.columns and 'Open' in data.columns:
+                stock_data = data['Close'].dropna()
+                stock_open = data['Open'].dropna()
+                
+                if len(stock_data) >= 2:
+                    last_close = stock_data.iloc[-2] 
+                    today_open = stock_open.iloc[-1]
                     
-                    if len(stock_data) >= 2:
-                        last_close = stock_data.iloc[-2] 
-                        today_open = stock_open.iloc[-1]
-                        
-                        gap_pct = ((today_open - last_close) / last_close) * 100
-                        
-                        results.append({
-                            "代號": sid,
-                            "名稱": stock_names[i],
-                            "昨收": round(float(last_close), 2),
-                            "今開": round(float(today_open), 2),
-                            "開高(%)": round(float(gap_pct), 2)
-                        })
-                        break # 成功抓到就跳出迴圈
-            except Exception:
-                continue
+                    gap_pct = ((today_open - last_close) / last_close) * 100
+                    
+                    results.append({
+                        "代號": stock["id"],
+                        "名稱": stock["name"],
+                        "昨收": round(float(last_close), 2),
+                        "今開": round(float(today_open), 2),
+                        "開高(%)": round(float(gap_pct), 2)
+                    })
+        except Exception:
+            continue
                 
     return pd.DataFrame(results)
 
@@ -100,11 +100,11 @@ today_date = datetime.now().strftime("%Y / %m / %d")
 st.title(f"🚀 {today_date} 上市櫃漲停開高監控")
 st.markdown("---")
 
-with st.spinner('正在同步連線 MoneyDJ (上市+上櫃) 與抓取最新報價...'):
-    ids, names = fetch_moneydj_limit_up()
+with st.spinner('正在同步連線 MoneyDJ 與抓取最新報價...'):
+    stock_list = fetch_moneydj_limit_up()
     
-    if ids:
-        df = fetch_today_open_gap(ids, names)
+    if stock_list:
+        df = fetch_today_open_gap(stock_list)
         
         if not df.empty:
             df = df.sort_values(by="開高(%)", ascending=False)
