@@ -4,7 +4,7 @@ import requests
 import yfinance as yf
 import urllib3
 import re
-from datetime import datetime  # <--- 新增：引入時間模組
+from datetime import datetime
 
 # 關閉 SSL 憑證警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -77,10 +77,11 @@ def fetch_today_open_gap(stock_ids, stock_names):
                     gap_pct = ((today_open - last_close) / last_close) * 100
                     
                     results.append({
-                        "商品名稱": stock_names[i],
-                        "昨收價": round(last_close, 2),
-                        "今日開盤": round(today_open, 2),
-                        "今日開高(%)": round(gap_pct, 2)
+                        "代號": sid,                 # 【修改1】新增股票代號欄位
+                        "名稱": stock_names[i],      # 將欄位名稱精簡
+                        "昨收": round(last_close, 2),
+                        "今開": round(today_open, 2),
+                        "開高(%)": round(gap_pct, 2)
                     })
             except Exception:
                 continue 
@@ -93,10 +94,8 @@ def fetch_today_open_gap(stock_ids, stock_names):
 # ==========================================
 # 3. 畫面渲染
 # ==========================================
-# 【修改1】取得今天的日期，並加到大標題中
 today_date = datetime.now().strftime("%Y / %m / %d")
-st.title(f"🚀 {today_date} 漲停強勢股 - 開高監控")
-st.markdown("資料來源: 尋找昨日 MoneyDJ 漲停清單，自動計算今日開盤跳空幅度。")
+st.title(f"🚀 {today_date} 漲停開高監控")
 st.markdown("---")
 
 with st.spinner('正在自動連線 MoneyDJ 與抓取最新報價...'):
@@ -106,28 +105,30 @@ with st.spinner('正在自動連線 MoneyDJ 與抓取最新報價...'):
         df = fetch_today_open_gap(ids, names)
         
         if not df.empty:
-            df = df.sort_values(by="今日開高(%)", ascending=False)
+            df = df.sort_values(by="開高(%)", ascending=False)
             
-            # 【修改2】針對資料表加上 set_properties 放大字體與增加儲存格間距
+            # 【修改2】優化排版：拿掉過大的間距，維持粗體，設定置中
             styled_df = df.style.format({
-                '今日開高(%)': '{:.2f}', 
-                '昨收價': '{:.2f}', 
-                '今日開盤': '{:.2f}'
+                '昨收': '{:.2f}', 
+                '今開': '{:.2f}',
+                '開高(%)': '{:.2f}'
             }).set_properties(**{
-                'font-size': '18px',     # 將字體放大到 18px (可依喜好改為 20px 等)
-                'font-weight': 'bold',   # 字體加粗
-                'padding': '12px'        # 讓格子變寬一點，數字不會擠在一起
+                'font-size': '16px',
+                'font-weight': 'bold',
+                'text-align': 'center'
             })
             
+            # 【修改3】加上 height=600，讓表格變成固定高度的捲動視窗
             st.dataframe(
                 styled_df,
                 hide_index=True,
-                use_container_width=True
+                use_container_width=True,
+                height=500
             )
             
             st.markdown("---")
             st.subheader("📝 總結統計")
-            st.metric(label="今日所有漲停股票平均開高", value=f"{df['今日開高(%)'].mean():.2f} %")
+            st.metric(label="今日所有漲停股票平均開高", value=f"{df['開高(%)'].mean():.2f} %")
             
         else:
             st.warning("今日尚無報價資料，或逢假日無開盤。")
