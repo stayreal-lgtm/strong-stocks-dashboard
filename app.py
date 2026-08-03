@@ -4,6 +4,7 @@ import requests
 import yfinance as yf
 import urllib3
 import re
+from datetime import datetime  # <--- 新增：引入時間模組
 
 # 關閉 SSL 憑證警告
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -92,7 +93,9 @@ def fetch_today_open_gap(stock_ids, stock_names):
 # ==========================================
 # 3. 畫面渲染
 # ==========================================
-st.title("🚀 漲停強勢股 - 自動化開高監控")
+# 【修改1】取得今天的日期，並加到大標題中
+today_date = datetime.now().strftime("%Y / %m / %d")
+st.title(f"🚀 {today_date} 漲停強勢股 - 開高監控")
 st.markdown("資料來源: 尋找昨日 MoneyDJ 漲停清單，自動計算今日開盤跳空幅度。")
 st.markdown("---")
 
@@ -105,8 +108,19 @@ with st.spinner('正在自動連線 MoneyDJ 與抓取最新報價...'):
         if not df.empty:
             df = df.sort_values(by="今日開高(%)", ascending=False)
             
+            # 【修改2】針對資料表加上 set_properties 放大字體與增加儲存格間距
+            styled_df = df.style.format({
+                '今日開高(%)': '{:.2f}', 
+                '昨收價': '{:.2f}', 
+                '今日開盤': '{:.2f}'
+            }).set_properties(**{
+                'font-size': '18px',     # 將字體放大到 18px (可依喜好改為 20px 等)
+                'font-weight': 'bold',   # 字體加粗
+                'padding': '12px'        # 讓格子變寬一點，數字不會擠在一起
+            })
+            
             st.dataframe(
-                df.style.format({'今日開高(%)': '{:.2f}', '昨收價': '{:.2f}', '今日開盤': '{:.2f}'}),
+                styled_df,
                 hide_index=True,
                 use_container_width=True
             )
